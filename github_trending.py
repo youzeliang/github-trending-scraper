@@ -12,11 +12,39 @@ GitHub趋势项目爬虫
 import argparse
 import csv
 import json
+import os
+import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Union
+from urllib.parse import urlsplit
+from urllib.request import getproxies
 
-import requests
-from bs4 import BeautifulSoup
+
+try:
+    import requests
+    from bs4 import BeautifulSoup
+    from requests.adapters import HTTPAdapter
+    from urllib3.util.retry import Retry
+except ModuleNotFoundError as exc:
+    # PyCharm or the terminal may still invoke the system Python even when the
+    # project has a working virtual environment. Retry with that interpreter so
+    # `python3 github_trending.py` behaves consistently after dependencies have
+    # been installed into .venv.
+    project_dir = Path(__file__).resolve().parent
+    venv_python = (
+        project_dir / ".venv" / ("Scripts" if os.name == "nt" else "bin") /
+        ("python.exe" if os.name == "nt" else "python")
+    )
+    if venv_python.exists() and Path(sys.prefix) != venv_python.parent.parent:
+        os.execv(str(venv_python), [str(venv_python), *sys.argv])
+
+    missing_package = "beautifulsoup4" if exc.name == "bs4" else exc.name
+    raise SystemExit(
+        f"缺少依赖 {missing_package!r}。请先运行：\n"
+        "python3 -m venv .venv\n"
+        ".venv/bin/python -m pip install -r requirements.txt"
+    ) from exc
 
 
 class GitHubTrending:
@@ -33,8 +61,128 @@ class GitHubTrending:
     def __init__(self) -> None:
         """初始化GitHub趋势爬虫"""
         self.base_dir = Path(__file__).resolve().parent
-        self.session = requests.Session()
-        self.session.headers.update(self.HEADERS)
+        self.session = self._create_session()
+        self.system_socks_proxy: Optional[str] = None
+        self._configure_system_proxy()
+
+    def _create_session(
+        self,
+        *,
+        trust_env: bool = True,
+        proxy: Optional[str] = None,
+    ) -> requests.Session:
+        """创建带临时故障重试的请求会话。"""
+        session = requests.Session()
+        session.headers.update(self.HEADERS)
+        session.trust_env = trust_env
+        if proxy:
+            session.proxies.update({"http": proxy, "https": proxy})
+
+        # TLS EOF 在本地代理切换线路时通常是暂时故障，也需要纳入重试。
+        # 403 不是临时服务错误，不能靠重复请求解决。
+        retry = Retry(
+            total=3,
+            connect=3,
+            read=3,
+            other=3,
+            backoff_factor=0.5,
+            status_forcelist=(429, 502, 503, 504),
+            allowed_methods=frozenset({"GET"}),
+            raise_on_status=False,
+        )
+        adapter = HTTPAdapter(max_retries=retry)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        return session
+
+    def _configure_system_proxy(self) -> None:
+        """优先使用环境/系统 HTTPS 代理，仅在缺少时补充 macOS SOCKS。"""
+        explicit_proxy = any(
+            os.environ.get(name) or os.environ.get(name.lower())
+            for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+        )
+        if sys.platform != "darwin" or explicit_proxy:
+            return
+
+        system_proxies = getproxies()
+        socks_proxy = system_proxies.get("socks")
+        if not socks_proxy:
+            return
+
+        parsed_proxy = urlsplit(socks_proxy)
+        if not parsed_proxy.hostname or not parsed_proxy.port:
+            return
+
+        # socks5h 让代理端解析 github.com，避免本地 DNS/直连失败。
+        proxy_url = f"socks5h://{parsed_proxy.hostname}:{parsed_proxy.port}"
+        self.system_socks_proxy = proxy_url
+
+        # requests 本身支持系统 HTTPS 代理，优先尊重它；SOCKS 留作链路
+        # 故障时的备用通道。如果没有 HTTP(S) 代理，则直接使用 SOCKS。
+        if system_proxies.get("https") or system_proxies.get("all"):
+            return
+
+        self.session.trust_env = False
+        self.session.proxies.update({"http": proxy_url, "https": proxy_url})
+
+    @staticmethod
+    def _response_text(response: requests.Response, url: str) -> str:
+        """校验 GitHub 响应并返回 HTML。"""
+        if response.status_code == 403:
+            raise requests.HTTPError(
+                f"HTTP 403：GitHub 或代理拒绝了请求（{url}）。"
+                "请检查当前代理节点能否在浏览器中打开该页面；"
+                "若短时间内频繁抓取，请稍后再试。",
+                response=response,
+            )
+        response.raise_for_status()
+        return response.text
+
+    def _fetch_html(self, url: str) -> str:
+        """获取页面；TLS 失败时切换代理，并用新连接再尝试一轮。"""
+        using_socks = (
+            self.system_socks_proxy is not None
+            and self.session.proxies.get("https") == self.system_socks_proxy
+        )
+        primary_route_name = "系统 SOCKS 代理" if using_socks else "当前网络/HTTP代理"
+        routes = [(primary_route_name, self.session, using_socks)]
+        if self.system_socks_proxy and not using_socks:
+            routes.append(("系统 SOCKS 代理", None, True))
+
+        last_error: Optional[requests.RequestException] = None
+        for round_number in range(2):
+            for route_number, (route_name, existing_session, use_socks) in enumerate(routes):
+                temporary_session: Optional[requests.Session] = None
+                session = existing_session
+                # 第二轮总是重建会话，清掉代理连接池中的异常连接。
+                if session is None or round_number > 0:
+                    temporary_session = self._create_session(
+                        trust_env=not use_socks,
+                        proxy=self.system_socks_proxy if use_socks else None,
+                    )
+                    session = temporary_session
+
+                if round_number == 0 and route_number == 1:
+                    print("当前网络/HTTP代理连接失败，正在尝试系统 SOCKS 代理...")
+                elif round_number == 1 and route_number == 0:
+                    print("代理链路仍不稳定，正在重建连接并重试...")
+
+                try:
+                    response = session.get(url, timeout=(10, 30))
+                    return self._response_text(response, url)
+                except (requests.ConnectionError, requests.Timeout) as error:
+                    last_error = error
+                finally:
+                    if temporary_session is not None:
+                        temporary_session.close()
+
+            if round_number == 0:
+                time.sleep(1)
+
+        route_names = "和".join(name for name, _, _ in routes)
+        raise requests.ConnectionError(
+            f"{route_names}均无法连接 GitHub（已重建连接重试）"
+        ) from last_error
 
     def get_trending(
         self, period: str = "daily", language: Optional[str] = None
@@ -77,11 +225,8 @@ class GitHubTrending:
 
         try:
             # 发送请求
-            response = self.session.get(url, timeout=30)
-            response.raise_for_status()  # 检查请求是否成功
-            
             # 解析HTML
-            repositories = self._parse_html(response.text)
+            repositories = self._parse_html(self._fetch_html(url))
             if not repositories:
                 print(f"警告: 未能从页面解析到任何项目，URL: {url}")
                 return []

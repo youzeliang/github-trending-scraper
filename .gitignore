@@ -112,5 +112,8 @@ venv.bak/
 
 *.json
 
+# 批量下载的 GitHub 仓库快照（体积大，不纳入版本管理）
+old/
+
 # Mac OS
 .DS_Store
